@@ -2,6 +2,24 @@
 
 最好用的 sing-box 一键安装脚本 & 管理脚本
 
+# 一键安装
+
+在 Linux 服务器上以 root 运行
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/uPsld/sing-box/main/install.sh)
+```
+
+默认创建 Hysteria2 节点。安装时会提示
+
+```text
+请输入 Hysteria2 跳跃端口段 (例如 20000-30000，回车使用随机单端口):
+```
+
+输入 `20000-30000` 即可启用端口跳跃。请在云安全组和防火墙放行 **UDP 20000-30000**。脚本按需安装 nftables，把该段发往本机的 UDP 流量转到首端口 `20000`，规则随服务启停。直接回车则保留原来的随机单端口。
+
+`sb info`、`sb url` 和 `sb qr` 会带上跳跃端口段。分享链接使用 `mport=20000-30000`。若客户端未自动识别，请手动填写端口段。使用 [Hysteria 2 官方客户端](https://v2.hysteria.network/zh/docs/advanced/Port-Hopping/) 时，服务器地址写成 `example.com:20000-30000`。
+
 # 特点
 
 - 快速安装
@@ -12,10 +30,10 @@
 - 兼容 sing-box 命令
 - 强大的快捷参数
 - 支持所有常用协议
-- 一键添加 VLESS-REALITY (默认)
+- 一键添加 VLESS-REALITY
 - 一键添加 TUIC
 - 一键添加 Trojan
-- 一键添加 Hysteria2
+- 一键添加 Hysteria2 (默认，可选端口跳跃)
 - 一键添加 AnyTLS
 - 一键添加 Shadowsocks 2022
 - 一键添加 VMess-(TCP/HTTP/QUIC)

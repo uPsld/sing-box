@@ -70,7 +70,7 @@ is_conf_dir=$is_core_dir/conf
 is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
-is_sh_repo=$author/$is_core
+is_sh_repo=uPsld/$is_core
 is_pkg="wget tar bash"
 # Alpine: gcompat provides glibc compatibility for prebuilt binaries
 [[ $cmd =~ apk ]] && is_pkg="$is_pkg gcompat jq"
@@ -177,7 +177,7 @@ download() {
         is_ok=$is_core_ok
         ;;
     sh)
-        link=https://github.com/${is_sh_repo}/releases/latest/download/code.tar.gz
+        link=https://github.com/${is_sh_repo}/archive/refs/heads/main.tar.gz
         name="$is_core_name 脚本"
         tmpfile=$tmpsh
         is_ok=$is_sh_ok
@@ -297,6 +297,41 @@ pass_args() {
     }
 }
 
+# Check both UDP socket tables once, even for a large range.
+used_udp_port() {
+    local file addr state p
+    for file in /proc/net/udp /proc/net/udp6; do
+        [[ -r $file ]] || continue
+        while read -r _ addr _ state _; do
+            [[ $state == 07 ]] || continue
+            p=$((16#${addr##*:}))
+            if (( p >= ${1%-*} && p <= ${1#*-} )); then
+                echo "$p"
+                return
+            fi
+        done <"$file"
+    done
+}
+
+ask_hop() {
+    local range used
+    while read -r -p "请输入 Hysteria2 跳跃端口段 (例如 20000-30000，回车使用随机单端口): " range; do
+        [[ $range ]] || return 0
+        if ! hop_valid "$range"; then
+            warn "请输入 1-65535 内的两个端口，起始端口须小于结束端口。"
+            continue
+        fi
+        used=$(used_udp_port "$range")
+        if [[ $used ]]; then
+            warn "UDP 端口 $used 已被占用，请换一个端口段。"
+            continue
+        fi
+        hop_range=$range
+        hop_port=${range%-*}
+        break
+    done
+}
+
 # exit and remove tmpdir
 exit_and_del_tmpdir() {
     rm -rf $tmpdir
@@ -307,7 +342,7 @@ exit_and_del_tmpdir() {
         echo
         exit 1
     }
-    exit
+    exit 0
 }
 
 # main
@@ -401,14 +436,34 @@ main() {
         exit_and_del_tmpdir
     }
 
-    # create sh dir...
-    mkdir -p $is_sh_dir
-
-    # copy sh file or unzip sh zip file.
+    # Check port hopping before writing the installation or enabling services.
     if [[ $local_install ]]; then
-        cp -rf $PWD/* $is_sh_dir
+        sh_source=$PWD
     else
-        tar zxf $is_sh_ok -C $is_sh_dir
+        sh_source=$tmpdir/sh
+        mkdir -p "$sh_source"
+        tar zxf "$is_sh_ok" --strip-components 1 -C "$sh_source" || exit_and_del_tmpdir
+    fi
+    . "$sh_source/src/port-hop.sh" || exit_and_del_tmpdir
+    hop_range= hop_port=
+    if [[ -t 0 || -f $0 ]]; then
+        ask_hop
+    elif ( : </dev/tty ) 2>/dev/null; then
+        ask_hop </dev/tty
+    fi
+    if [[ $hop_range ]]; then
+        type -P nft >/dev/null || install_pkg nftables
+        if ! hop_rules --check; then
+            msg err "无法配置端口跳跃，请检查 nftables 和网络管理权限，或重新安装时回车跳过。"
+            exit_and_del_tmpdir
+        fi
+        port=$hop_port
+    fi
+
+    mkdir -p "$is_sh_dir"
+    cp -rf "$sh_source"/* "$is_sh_dir" || exit_and_del_tmpdir
+    if [[ $hop_range ]]; then
+        echo "$hop_port $hop_range" >"$hop_file" || exit_and_del_tmpdir
     fi
 
     # create core bin dir
@@ -443,7 +498,10 @@ main() {
     # create service
     load systemd.sh
     is_new_install=1
-    install_service $is_core &>/dev/null
+    install_service "$is_core" &>/dev/null || {
+        msg err "创建 $is_core_name 服务失败。"
+        exit_and_del_tmpdir
+    }
 
     # create condf dir
     mkdir -p $is_conf_dir
@@ -451,8 +509,6 @@ main() {
     load core.sh
     # create a config
     add hy2
-    # wait for background tasks (e.g., OpenRC service start)
-    wait
     # remove tmp dir and exit.
     exit_and_del_tmpdir ok
 }

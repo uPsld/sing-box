@@ -18,13 +18,15 @@ install_service_systemd() {
 [Unit]
 Description=$is_core_name Service
 Documentation=$is_doc_site
-After=network.target nss-lookup.target
+After=network.target nss-lookup.target nftables.service firewalld.service
 
 [Service]
 #User=nobody
 User=root
 NoNewPrivileges=true
+ExecStartPre=/bin/bash $is_sh_dir/src/port-hop.sh start
 ExecStart=$is_core_bin run -c $is_config_json -C $is_conf_dir
+ExecStopPost=/bin/bash $is_sh_dir/src/port-hop.sh stop
 Restart=on-failure
 RestartPreventExitStatus=23
 LimitNPROC=10000
@@ -87,9 +89,17 @@ error_log="/var/log/$is_core/error.log"
 
 supervisor=supervise-daemon
 
+start_pre() {
+    /bin/bash $is_sh_dir/src/port-hop.sh start
+}
+
+stop_post() {
+    /bin/bash $is_sh_dir/src/port-hop.sh stop
+}
+
 depend() {
     need net
-    after firewall
+    after firewall nftables
 }
 EOF
         chmod +x /etc/init.d/$is_core

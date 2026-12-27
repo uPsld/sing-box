@@ -1,5 +1,11 @@
 #!/bin/bash
 
+load port-hop.sh
+if ! hop_read; then
+    hop_port= hop_range=
+    warn "无法读取跳跃端口段: $hop_file"
+fi
+
 protocol_list=(
     TUIC
     Trojan
@@ -68,6 +74,7 @@ info_list=(
     "用户名 (Username)"
     "跳过证书验证 (allowInsecure)"
     "拥塞控制算法 (congestion_control)"
+    "跳跃端口段 (UDP)"
 )
 change_list=(
     "更改协议"
@@ -107,8 +114,8 @@ if ! type -P shuf &>/dev/null; then
     }
 fi
 
-is_random_ss_method=${ss_method_list[$(shuf -i 4-6 -n1)]} # random only use ss2022
-is_random_servername=${servername_list[$(shuf -i 0-${#servername_list[@]} -n1) - 1]}
+is_random_ss_method=${ss_method_list[$(shuf -i 4-6 -n 1)]} # random only use ss2022
+is_random_servername=${servername_list[$(shuf -i 1-${#servername_list[@]} -n 1) - 1]}
 
 msg() {
     echo -e "$@"
@@ -198,6 +205,11 @@ is_test() {
 }
 
 is_port_used() {
+    if [[ $hop_range && $1 =~ ^[1-9][0-9]{0,4}$ && $is_config_file != "Hysteria2-$hop_port.json" ]] &&
+        (( $1 >= ${hop_range%-*} && $1 <= ${hop_range#*-} )); then
+        echo "$1"
+        return
+    fi
     if [[ $(type -P netstat) ]]; then
         [[ ! $is_used_port ]] && is_used_port="$(netstat -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
         echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
@@ -208,9 +220,10 @@ is_port_used() {
         echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
         return
     fi
-    is_cant_test_port=1
-    msg "$is_warn 无法检测端口是否可用."
-    msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+    # Minimal systems may have neither netstat nor ss.
+    local hex
+    printf -v hex '%04X' "$1"
+    grep -hE "^[[:space:]]*[0-9]+: [0-9A-F]+:$hex " /proc/net/{tcp,tcp6,udp,udp6} 2>/dev/null
 }
 
 # ask input a string or pick a option for list.
@@ -355,7 +368,11 @@ create() {
             create caddy $net
         }
         # restart core
-        manage restart &
+        if [[ $is_new_install ]]; then
+            manage restart || err "启动 $is_core_name 失败，请检查服务日志。"
+        else
+            manage restart &
+        fi
         ;;
     client)
         is_tls=tls
@@ -389,7 +406,9 @@ create() {
         is_outbounds='outbounds:[{tag:"direct",type:"direct"}]'
         is_server_config_json=$(jq "{$is_log,$is_dns,$is_ntp$is_outbounds}" <<<{})
         cat <<<$is_server_config_json >$is_config_json
-        manage restart &
+        if [[ ! $is_new_install ]]; then
+            manage restart &
+        fi
         ;;
     esac
 }
@@ -662,6 +681,16 @@ del() {
             msg "\n是否删除配置文件?: $is_config_file"
             pause
         fi
+        # Changes replace the old file via del, including password-only changes.
+        if [[ $hop_range && $is_config_file == "Hysteria2-$hop_port.json" ]]; then
+            if [[ $is_change && $is_protocol == hysteria2 ]]; then
+                hop_port=$port
+                echo "$hop_port $hop_range" >"$hop_file" || err "无法更新跳跃端口段。"
+            else
+                rm -f "$hop_file" || err "无法删除跳跃端口段。"
+                hop_port= hop_range=
+            fi
+        fi
         rm -rf $is_conf_dir/"$is_config_file"
         [[ ! $is_new_json ]] && manage restart &
         [[ ! $is_no_del_msg ]] && _green "\n已删除: $is_config_file\n"
@@ -695,6 +724,7 @@ uninstall() {
         ask string y "是否卸载 ${is_core_name}? [y]:"
     fi
     manage stop &>/dev/null
+    hop_stop || err "无法清理跳跃端口规则。"
     manage disable &>/dev/null
     rm -rf $is_core_dir $is_log_dir $is_sh_bin ${is_sh_bin/$is_core/sb}
     if [[ $is_systemd ]]; then
@@ -721,6 +751,7 @@ uninstall() {
 
 # manage run status
 manage() {
+    local result
     [[ $is_dont_auto_exit ]] && return
     case $1 in
     1 | start)
@@ -769,7 +800,9 @@ manage() {
             ;;
         esac
     fi
-    [[ $is_test_run && ! $is_new_install ]] && {
+    result=$?
+    [[ $is_new_install ]] && return "$result"
+    [[ $is_test_run ]] && {
         sleep 2
         if [[ ! $(pgrep -f $is_run_bin) ]]; then
             is_run_fail=${is_do_name_msg,,}
@@ -1323,7 +1356,7 @@ get() {
     reinstall)
         is_install_sh=$(cat $is_sh_dir/install.sh)
         uninstall
-        bash <<<$is_install_sh
+        bash -c "$is_install_sh"
         ;;
     test-run)
         if [[ $is_systemd ]]; then
@@ -1431,8 +1464,14 @@ info() {
         is_info_show=(0 1 2 10 8 9 20)
         # fix xray core for client use.
         is_sha256=$(openssl x509 -noout -fingerprint -sha256 -in $is_core_dir/bin/tls.cer | sed 's/.*=//;s/://g')
-        is_url="$is_protocol://$password@$is_addr:$port?alpn=h3&insecure=1&allowInsecure=1&pinSHA256=$is_sha256#233boy-$net-$is_addr"
         is_info_str=($is_protocol $is_addr $port $password tls h3 "true (设置, 固定证书>证书指纹(SHA-256): $is_sha256)")
+        local mport=
+        if [[ $hop_range && $is_config_name == "Hysteria2-$hop_port.json" ]]; then
+            mport="&mport=$hop_range"
+            is_info_show+=(22)
+            is_info_str+=("$hop_range")
+        fi
+        is_url="$is_protocol://$password@$is_addr:$port?alpn=h3&insecure=1&allowInsecure=1&pinSHA256=$is_sha256${mport}#233boy-$net-$is_addr"
         ;;
     tuic)
         is_insecure=1
@@ -1492,6 +1531,7 @@ info() {
         msg "$a $tt= \e[${is_color}m${is_info_str[$i]}\e[0m"
     done
     if [[ $is_new_install ]]; then
+        [[ $mport ]] && msg "请在云安全组和防火墙放行 UDP $hop_range。"
         warn "首次安装请查看脚本帮助文档: $(msg_ul https://233boy.com/$is_core/$is_core-script/)"
     fi
     if [[ $is_url ]]; then
@@ -1600,7 +1640,11 @@ update() {
     fi
     download $is_update_name $is_new_ver
     msg "更新成功, 当前 $is_show_name 版本: $(_green $is_new_ver)\n"
-    msg "$(_green 请查看更新说明: https://github.com/$is_update_repo/releases/tag/$is_new_ver)\n"
+    if [[ $is_update_name == sh && $sh_ref == heads/main ]]; then
+        msg "$(_green 查看脚本更新: https://github.com/$is_update_repo/commits/main/)\n"
+    else
+        msg "$(_green 请查看更新说明: https://github.com/$is_update_repo/releases/tag/$is_new_ver)\n"
+    fi
     [[ $is_update_name != 'sh' ]] && manage restart $is_update_name &
 }
 
